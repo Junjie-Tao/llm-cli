@@ -205,15 +205,8 @@ def main() -> None:
 
     args = sys.argv[1:]
 
-    if args and args[0] in ("-h", "--help"):
-        print(__doc__)
-        return
-
-    if args and args[0] in ("-l", "--list"):
-        for i, q in enumerate(PRESET_QUESTIONS, 1):
-            print(f"{i}. {q}")
-        return
-
+    # 先剥离 -r / -f 这类开关参数，再判断 --help / --list
+    # 否则 "python chat.py -r --list" 里 --list 不在 args[0]，会被当成问题发给模型
     show_reasoning = False
     if "-r" in args or "--reasoning" in args:
         show_reasoning = True
@@ -229,6 +222,15 @@ def main() -> None:
             file_path = args[idx + 1]
             del args[idx:idx + 2]
             break
+
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+
+    if args and args[0] in ("-l", "--list"):
+        for i, q in enumerate(PRESET_QUESTIONS, 1):
+            print(f"{i}. {q}")
+        return
 
     # 决定要问哪些问题
     source_desc = None
