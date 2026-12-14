@@ -1,7 +1,7 @@
 """chat.py —— 调用 AI 回答预设好的问题，并把答案流式打印到终端。
 
 用法：
-    python chat.py                    # 回答第 1 个预设问题
+    python chat.py                    # 无参数：从标准输入读问题（管道 / 重定向）
     python chat.py 2                  # 回答第 2 个预设问题
     python chat.py all                # 依次回答所有预设问题
     python chat.py "自定义的问题"      # 临时问一个（不进配置文件）
@@ -9,7 +9,17 @@
     python chat.py -r 1               # 额外显示模型的思考过程（reasoning）
     python chat.py --file q.txt       # 从文件读取问题，每行一个（空行和 # 开头的行跳过）
 
-配置来自同目录的 .env：DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL / DEEPSEEK_MODEL
+标准输入示例（Windows）：
+    PowerShell:  Get-Content -Encoding UTF8 q.txt | python chat.py
+    cmd:         type q.txt | python chat.py
+    Git Bash:    cat q.txt | python chat.py
+
+注意：PowerShell 的 Get-Content 默认按 GBK 解码，读无 BOM 的 UTF-8 文件会乱码，
+     中文文件务必加 -Encoding UTF8；PowerShell 也不支持 "< q.txt" 这种输入重定向。
+
+     另外 PowerShell 5.1 的 $OutputEncoding 默认是 ASCII，管道里中文会被替换成 "?"，
+     管道前先执行：$OutputEncoding = [System.Text.Encoding]::UTF8
+     最省事的是直接用 --file 读文件，完全不经过 PowerShell 的编码环节。
 """
 
 import os
@@ -54,6 +64,15 @@ def load_config() -> tuple[str, str, str]:
     return api_key, base_url, model
 
 
+def parse_questions(text: str) -> list[str]:
+    """把整段文本解析成问题列表：每行一个，空行和 # 开头的行跳过。"""
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
 def read_questions(file_arg: str) -> list[str]:
     """从文本文件读取问题：每行一个，空行和 # 开头的行跳过。"""
     path = Path(file_arg).expanduser()
@@ -75,13 +94,28 @@ def read_questions(file_arg: str) -> list[str]:
     if text is None:
         sys.exit(f"无法识别文件编码（试过 UTF-8 / GBK）：{path}")
 
-    questions = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
+    questions = parse_questions(text)
     if not questions:
         sys.exit(f"文件里没有有效问题（空行和 # 开头的行会被跳过）：{path}")
+    return questions
+
+
+def read_stdin_questions() -> list[str]:
+    """从标准输入读取问题（管道或重定向）。按字节读，再试 UTF-8 / GBK 解码。"""
+    raw = sys.stdin.buffer.read()
+    text = None
+    for enc in ("utf-8-sig", "gbk"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        sys.exit("无法识别标准输入的编码（试过 UTF-8 / GBK）。")
+
+    questions = parse_questions(text)
+    if not questions:
+        sys.exit("标准输入里没有有效问题（空行和 # 开头的行会被跳过）。")
     return questions
 
 
@@ -166,10 +200,19 @@ def main() -> None:
             break
 
     # 决定要问哪些问题
+    source_desc = None
     if file_path:
         targets = read_questions(file_path)
+        source_desc = file_path
     elif not args:
-        targets = [PRESET_QUESTIONS[0]]
+        if sys.stdin.isatty():
+            # 终端里直接运行：stdin 连着键盘，直接读会静默卡住，回退到预设问题
+            print("提示：未检测到管道输入，使用第 1 个预设问题。", file=sys.stderr)
+            print("      从输入读问题：Get-Content -Encoding UTF8 q.txt | python chat.py", file=sys.stderr)
+            targets = [PRESET_QUESTIONS[0]]
+        else:
+            targets = read_stdin_questions()
+            source_desc = "标准输入"
     elif args[0].lower() == "all":
         targets = list(PRESET_QUESTIONS)
     elif args[0].isdigit():
@@ -184,8 +227,8 @@ def main() -> None:
     client = OpenAI(api_key=api_key, base_url=base_url, timeout=120.0, max_retries=2)
 
     header = f"模型：{model}　接口：{base_url}"
-    if file_path:
-        header += f"\n问题来源：{file_path}（共 {len(targets)} 个）"
+    if source_desc:
+        header += f"\n问题来源：{source_desc}（共 {len(targets)} 个）"
     print(header + "\n")
 
     for i, question in enumerate(targets, 1):
