@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """chat.py —— 调用 AI 回答预设好的问题，并把答案流式打印到终端。
 
 用法：
@@ -49,17 +48,19 @@ def load_config() -> tuple[str, str, str]:
     if not api_key or api_key.startswith("sk-your"):
         sys.exit("DEEPSEEK_API_KEY 未配置或仍是占位符，请检查 .env。")
 
-    base_url = (os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").strip()
-    model = (os.getenv("DEEPSEEK_MODEL") or "deepseek-flash").strip()
+    base_url = (os.getenv("DEEPSEEK_BASE_URL")).strip()
+    model = (os.getenv("DEEPSEEK_MODEL")).strip()
     return api_key, base_url, model
 
 
-def ask_stream(client: OpenAI, model: str, question: str, show_reasoning: bool) -> None:
-    """发一个问题，把模型回答边收边打印。"""
+def ask_stream(client: OpenAI, model: str, question: str, show_reasoning: bool) -> str:
+    """发一个问题，边收边打印，并返回完整回答字符串。"""
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": question},
     ]
+
+    parts: list[str] = []  # 收集碎片，最后拼成完整回答交给调用方
 
     try:
         stream = client.chat.completions.create(
@@ -79,8 +80,11 @@ def ask_stream(client: OpenAI, model: str, question: str, show_reasoning: bool) 
                 sys.stdout.flush()
 
             if delta.content:
-                sys.stdout.write(delta.content)
-                sys.stdout.flush()
+                sys.stdout.write(delta.content)   # 给人看
+                sys.stdout.flush()                # 立刻刷出来
+                parts.append(delta.content)       # 给程序用
+
+        return "".join(parts)                     # 循环结束后返回完整字符串
 
     except AuthenticationError:
         sys.exit("\n鉴权失败：API Key 无效或已过期，请检查 .env 里的 DEEPSEEK_API_KEY。")
@@ -142,7 +146,8 @@ def main() -> None:
         print(f"问：{question}")
         print("答：", end="", flush=True)
 
-        ask_stream(client, model, question, show_reasoning)
+        # 返回值先留着，Day 3 的 --file 和 Day 5 的 JSON 解析都要用它
+        answer = ask_stream(client, model, question, show_reasoning)
 
         print("\n")
 
