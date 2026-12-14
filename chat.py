@@ -48,8 +48,8 @@ def load_config() -> tuple[str, str, str]:
     if not api_key or api_key.startswith("sk-your"):
         sys.exit("DEEPSEEK_API_KEY 未配置或仍是占位符，请检查 .env。")
 
-    base_url = (os.getenv("DEEPSEEK_BASE_URL")).strip()
-    model = (os.getenv("DEEPSEEK_MODEL")).strip()
+    base_url = (os.getenv("DEEPSEEK_BASE_URL" or "https://api.deepseek.com")).strip()
+    model = (os.getenv("DEEPSEEK_MODEL" or "deepseek-flash")).strip()
     return api_key, base_url, model
 
 
