@@ -20,6 +20,13 @@
      另外 PowerShell 5.1 的 $OutputEncoding 默认是 ASCII，管道里中文会被替换成 "?"，
      管道前先执行：$OutputEncoding = [System.Text.Encoding]::UTF8
      最省事的是直接用 --file 读文件，完全不经过 PowerShell 的编码环节。
+
+输出约定（可直接接管道 / 重定向）：
+    stdout —— 只有模型的正文回答，干净数据，下游不需要清洗
+    stderr —— 模型名、接口、问题、分隔线、思考过程等提示信息
+    例：python chat.py --file q.txt > answers.txt    # 文件里只有回答
+
+配置来自同目录的 .env：DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL / DEEPSEEK_MODEL
 """
 
 import os
@@ -142,8 +149,8 @@ def ask_stream(client: OpenAI, model: str, question: str, show_reasoning: bool) 
             # 推理模型的思考过程（deepseek-flash 会返回 reasoning_content）
             reasoning = getattr(delta, "reasoning_content", None)
             if show_reasoning and reasoning:
-                sys.stdout.write(f"\033[2m{reasoning}\033[0m")
-                sys.stdout.flush()
+                sys.stderr.write(f"\033[2m{reasoning}\033[0m")   # 思考过程属于提示，不进 stdout
+                sys.stderr.flush()
 
             if delta.content:
                 sys.stdout.write(delta.content)   # 给人看
@@ -164,13 +171,19 @@ def ask_stream(client: OpenAI, model: str, question: str, show_reasoning: bool) 
         sys.exit("\n已手动中断。")
 
 
-def main() -> None:
-    # Windows 下输出被重定向（管道/文件）时，强制 UTF-8，避免中文乱码
-    if os.name == "nt" and not sys.stdout.isatty():
+def _force_utf8(stream) -> None:
+    """Windows 下被重定向（管道/文件）时，把输出流切成 UTF-8，避免中文乱码。"""
+    if os.name == "nt" and not stream.isatty():
         try:
-            sys.stdout.reconfigure(encoding="utf-8")
+            stream.reconfigure(encoding="utf-8")
         except Exception:
             pass
+
+
+def main() -> None:
+    # stdout 可能被管道接走，stderr 可能被重定向到日志，两者分别处理
+    _force_utf8(sys.stdout)
+    _force_utf8(sys.stderr)
 
     args = sys.argv[1:]
 
@@ -229,18 +242,21 @@ def main() -> None:
     header = f"模型：{model}　接口：{base_url}"
     if source_desc:
         header += f"\n问题来源：{source_desc}（共 {len(targets)} 个）"
-    print(header + "\n")
+    print(header + "\n", file=sys.stderr)
 
     for i, question in enumerate(targets, 1):
         if len(targets) > 1:
-            print(f"──── 问题 {i}/{len(targets)} ────")
-        print(f"问：{question}")
-        print("答：", end="", flush=True)
+            print(f"──── 问题 {i}/{len(targets)} ────", file=sys.stderr)
+        print(f"问：{question}", file=sys.stderr)
+        print("答：", end="", file=sys.stderr, flush=True)
 
-        # 返回值先留着，Day 3 的 --file 和 Day 5 的 JSON 解析都要用它
+        # 返回值先留着，Day 5 的 JSON 解析要用它
         answer = ask_stream(client, model, question, show_reasoning)
 
-        print("\n")
+        # stdout 只写正文：每段回答以换行结束，多段之间自然分隔
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        print(file=sys.stderr)   # 终端里空一行（只影响 stderr）
 
 
 if __name__ == "__main__":
