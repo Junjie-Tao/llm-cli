@@ -7,6 +7,7 @@
     python chat.py "自定义的问题"      # 临时问一个（不进配置文件）
     python chat.py --list             # 只列出预设问题，不调用 API
     python chat.py -r 1               # 额外显示模型的思考过程（reasoning）
+    python chat.py --file q.txt       # 从文件读取问题，每行一个（空行和 # 开头的行跳过）
 
 配置来自同目录的 .env：DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL / DEEPSEEK_MODEL
 """
@@ -48,9 +49,40 @@ def load_config() -> tuple[str, str, str]:
     if not api_key or api_key.startswith("sk-your"):
         sys.exit("DEEPSEEK_API_KEY 未配置或仍是占位符，请检查 .env。")
 
-    base_url = (os.getenv("DEEPSEEK_BASE_URL" or "https://api.deepseek.com")).strip()
-    model = (os.getenv("DEEPSEEK_MODEL" or "deepseek-flash")).strip()
+    base_url = (os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").strip()
+    model = (os.getenv("DEEPSEEK_MODEL") or "deepseek-flash").strip()
     return api_key, base_url, model
+
+
+def read_questions(file_arg: str) -> list[str]:
+    """从文本文件读取问题：每行一个，空行和 # 开头的行跳过。"""
+    path = Path(file_arg).expanduser()
+    if not path.is_absolute():
+        path = (Path.cwd() / path).resolve()   # 相对路径按"你敲命令时所在的目录"算
+
+    if not path.exists():
+        sys.exit(f"找不到问题文件：{path}")
+    if not path.is_file():
+        sys.exit(f"这不是一个文件：{path}")
+
+    text = None
+    for enc in ("utf-8-sig", "gbk"):           # 兼容带 BOM 的 UTF-8 和 Windows 常见 GBK
+        try:
+            text = path.read_text(encoding=enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        sys.exit(f"无法识别文件编码（试过 UTF-8 / GBK）：{path}")
+
+    questions = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not questions:
+        sys.exit(f"文件里没有有效问题（空行和 # 开头的行会被跳过）：{path}")
+    return questions
 
 
 def ask_stream(client: OpenAI, model: str, question: str, show_reasoning: bool) -> str:
@@ -122,8 +154,21 @@ def main() -> None:
         show_reasoning = True
         args = [a for a in args if a not in ("-r", "--reasoning")]
 
+    # --file / -f：从文件读取问题（每行一个）
+    file_path = None
+    for flag in ("-f", "--file"):
+        if flag in args:
+            idx = args.index(flag)
+            if idx + 1 >= len(args):
+                sys.exit(f"{flag} 后面要跟文件路径，例如：python chat.py {flag} questions.txt")
+            file_path = args[idx + 1]
+            del args[idx:idx + 2]
+            break
+
     # 决定要问哪些问题
-    if not args:
+    if file_path:
+        targets = read_questions(file_path)
+    elif not args:
         targets = [PRESET_QUESTIONS[0]]
     elif args[0].lower() == "all":
         targets = list(PRESET_QUESTIONS)
@@ -138,7 +183,10 @@ def main() -> None:
     api_key, base_url, model = load_config()
     client = OpenAI(api_key=api_key, base_url=base_url, timeout=120.0, max_retries=2)
 
-    print(f"模型：{model}　接口：{base_url}\n")
+    header = f"模型：{model}　接口：{base_url}"
+    if file_path:
+        header += f"\n问题来源：{file_path}（共 {len(targets)} 个）"
+    print(header + "\n")
 
     for i, question in enumerate(targets, 1):
         if len(targets) > 1:

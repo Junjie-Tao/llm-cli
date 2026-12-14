@@ -1,0 +1,4 @@
+# 每行一个问题；空行和 # 开头的行会被跳过
+# 用法：python chat.py --file questions.txt
+用一句话解释什么是技术资产。
+Python 的 list 和 tuple 有什么区别？
