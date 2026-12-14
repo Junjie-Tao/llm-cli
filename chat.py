@@ -26,11 +26,19 @@
     stderr —— 模型名、接口、问题、分隔线、思考过程等提示信息
     例：python chat.py --file q.txt > answers.txt    # 文件里只有回答
 
+运行日志：
+    每个问题一行，追加写入同目录的 runs.jsonl（UTF-8 / 每行一个 JSON 对象）
+    字段：ts / source / model / base_url / question / answer / status / error / elapsed_ms
+    写日志失败只会在 stderr 报警告，不会中断问答
+
 配置来自同目录的 .env：DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL / DEEPSEEK_MODEL
 """
 
+import json
 import os
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -43,6 +51,7 @@ from openai import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
+LOG_PATH = BASE_DIR / "runs.jsonl"   # 每个问题一行，供后续分析（Day 5）
 
 # ===== 预设问题：想改问什么就改这里 =====
 PRESET_QUESTIONS = [
@@ -171,6 +180,15 @@ def ask_stream(client: OpenAI, model: str, question: str, show_reasoning: bool) 
         sys.exit("\n已手动中断。")
 
 
+def log_run(record: dict) -> None:
+    """把一条记录追加到 runs.jsonl（每行一个 JSON）。写失败不中断主流程。"""
+    try:
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        print(f"警告：日志写入失败（{exc}），本次继续执行。", file=sys.stderr)
+
+
 def _force_utf8(stream) -> None:
     """Windows 下被重定向（管道/文件）时，把输出流切成 UTF-8，避免中文乱码。"""
     if os.name == "nt" and not stream.isatty():
@@ -214,9 +232,11 @@ def main() -> None:
 
     # 决定要问哪些问题
     source_desc = None
+    source_kind = "preset"
     if file_path:
         targets = read_questions(file_path)
         source_desc = file_path
+        source_kind = "file"
     elif not args:
         if sys.stdin.isatty():
             # 终端里直接运行：stdin 连着键盘，直接读会静默卡住，回退到预设问题
@@ -226,6 +246,7 @@ def main() -> None:
         else:
             targets = read_stdin_questions()
             source_desc = "标准输入"
+            source_kind = "stdin"
     elif args[0].lower() == "all":
         targets = list(PRESET_QUESTIONS)
     elif args[0].isdigit():
@@ -235,6 +256,7 @@ def main() -> None:
         targets = [PRESET_QUESTIONS[idx]]
     else:
         targets = [" ".join(args)]
+        source_kind = "custom"
 
     api_key, base_url, model = load_config()
     client = OpenAI(api_key=api_key, base_url=base_url, timeout=120.0, max_retries=2)
@@ -251,7 +273,29 @@ def main() -> None:
         print("答：", end="", file=sys.stderr, flush=True)
 
         # 返回值先留着，Day 5 的 JSON 解析要用它
-        answer = ask_stream(client, model, question, show_reasoning)
+        record = {
+            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "source": source_kind,
+            "model": model,
+            "base_url": base_url,
+            "question": question,
+            "answer": None,
+            "status": "ok",
+            "error": None,
+            "elapsed_ms": None,
+        }
+        started = time.perf_counter()
+        try:
+            record["answer"] = ask_stream(client, model, question, show_reasoning)
+        except SystemExit as exc:      # ask_stream 用 sys.exit 报错：先记账，再放行
+            record["status"] = "error"
+            record["error"] = str(exc).strip()
+            record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+            log_run(record)
+            raise
+
+        record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+        log_run(record)
 
         # stdout 只写正文：每段回答以换行结束，多段之间自然分隔
         sys.stdout.write("\n")
