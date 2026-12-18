@@ -73,6 +73,24 @@ class ChatError(Exception):
     """单个问题调用失败（鉴权 / 网络 / 限流 / 接口错误）。"""
 
 
+def to_chat_error(exc: Exception, base_url: str) -> ChatError:
+    """把 openai SDK 的异常翻译成面向用户的中文 ChatError。"""
+    if isinstance(exc, AuthenticationError):
+        return ChatError("鉴权失败：API Key 无效或已过期，请检查 .env 里的 DEEPSEEK_API_KEY。")
+    if isinstance(exc, APIConnectionError):
+        return ChatError(f"网络异常：连不上 {base_url}，请检查网络或代理。")
+    if isinstance(exc, RateLimitError):
+        return ChatError("触发限流（429），请稍后再试。")
+    if isinstance(exc, APIError):
+        return ChatError(f"接口返回错误：{exc}")
+    return ChatError(str(exc))
+
+
+def make_client(api_key: str, base_url: str) -> OpenAI:
+    """创建 OpenAI 客户端（统一的超时与重试设置）。"""
+    return OpenAI(api_key=api_key, base_url=base_url, timeout=120.0, max_retries=2)
+
+
 def load_config() -> tuple[str, str, str]:
     """读取 .env 并返回 (api_key, base_url, model)。缺配置直接退出并给提示。"""
     env_path = BASE_DIR / ".env"
@@ -178,14 +196,8 @@ def ask_stream(client: OpenAI, model: str, question: str, show_reasoning: bool) 
 
         return "".join(parts)                     # 循环结束后返回完整字符串
 
-    except AuthenticationError:
-        raise ChatError("鉴权失败：API Key 无效或已过期，请检查 .env 里的 DEEPSEEK_API_KEY。")
-    except APIConnectionError:
-        raise ChatError(f"网络异常：连不上 {client.base_url}，请检查网络或代理。")
-    except RateLimitError:
-        raise ChatError("触发限流（429），请稍后再试。")
-    except APIError as exc:
-        raise ChatError(f"接口返回错误：{exc}")
+    except (AuthenticationError, APIConnectionError, RateLimitError, APIError) as exc:
+        raise to_chat_error(exc, client.base_url) from exc
     except KeyboardInterrupt:
         # 用户中断不是"某题失败"，不能进批量容错逻辑，直接退出
         sys.exit("\n已手动中断。")
@@ -200,7 +212,7 @@ def log_run(record: dict) -> None:
         print(f"警告：日志写入失败（{exc}），本次继续执行。", file=sys.stderr)
 
 
-def _force_utf8(stream) -> None:
+def force_utf8(stream) -> None:
     """Windows 下被重定向（管道/文件）时，把输出流切成 UTF-8，避免中文乱码。"""
     if os.name == "nt" and not stream.isatty():
         try:
@@ -211,8 +223,8 @@ def _force_utf8(stream) -> None:
 
 def main() -> None:
     # stdout 可能被管道接走，stderr 可能被重定向到日志，两者分别处理
-    _force_utf8(sys.stdout)
-    _force_utf8(sys.stderr)
+    force_utf8(sys.stdout)
+    force_utf8(sys.stderr)
 
     args = sys.argv[1:]
 
@@ -277,7 +289,7 @@ def main() -> None:
         source_kind = "custom"
 
     api_key, base_url, model = load_config()
-    client = OpenAI(api_key=api_key, base_url=base_url, timeout=120.0, max_retries=2)
+    client = make_client(api_key, base_url)
 
     header = f"模型：{model}　接口：{base_url}"
     if source_desc:
