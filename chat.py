@@ -8,6 +8,12 @@
     python chat.py --list             # 只列出预设问题，不调用 API
     python chat.py -r 1               # 额外显示模型的思考过程（reasoning）
     python chat.py --file q.txt       # 从文件读取问题，每行一个（空行和 # 开头的行跳过）
+    python chat.py --fail-fast --file q.txt   # 批量时遇到首个错误立即停止
+
+批量与错误：
+    一次处理多个问题时，单题失败不中断整批：该题错误仍写入 runs.jsonl，最后在 stderr 打印
+    「成功 X / 失败 Y」汇总，只展开首个错误（其余见日志）。加 --fail-fast（或 -x）则遇到
+    第一个错误就停。单条问答始终立即退出。有失败时进程退出码为 1。
 
 标准输入示例（Windows）：
     PowerShell:  Get-Content -Encoding UTF8 q.txt | python chat.py
@@ -61,6 +67,10 @@ PRESET_QUESTIONS = [
 ]
 
 SYSTEM_PROMPT = "你是一个简洁、准确的助手。用中文回答，直接给结论，不要客套话。"
+
+
+class ChatError(Exception):
+    """单个问题调用失败（鉴权 / 网络 / 限流 / 接口错误）。"""
 
 
 def load_config() -> tuple[str, str, str]:
@@ -169,14 +179,15 @@ def ask_stream(client: OpenAI, model: str, question: str, show_reasoning: bool) 
         return "".join(parts)                     # 循环结束后返回完整字符串
 
     except AuthenticationError:
-        sys.exit("\n鉴权失败：API Key 无效或已过期，请检查 .env 里的 DEEPSEEK_API_KEY。")
+        raise ChatError("鉴权失败：API Key 无效或已过期，请检查 .env 里的 DEEPSEEK_API_KEY。")
     except APIConnectionError:
-        sys.exit(f"\n网络异常：连不上 {client.base_url}，请检查网络或代理。")
+        raise ChatError(f"网络异常：连不上 {client.base_url}，请检查网络或代理。")
     except RateLimitError:
-        sys.exit("\n触发限流（429），请稍后再试。")
+        raise ChatError("触发限流（429），请稍后再试。")
     except APIError as exc:
-        sys.exit(f"\n接口返回错误：{exc}")
+        raise ChatError(f"接口返回错误：{exc}")
     except KeyboardInterrupt:
+        # 用户中断不是"某题失败"，不能进批量容错逻辑，直接退出
         sys.exit("\n已手动中断。")
 
 
@@ -211,6 +222,11 @@ def main() -> None:
     if "-r" in args or "--reasoning" in args:
         show_reasoning = True
         args = [a for a in args if a not in ("-r", "--reasoning")]
+
+    fail_fast = False
+    if "--fail-fast" in args or "-x" in args:
+        fail_fast = True
+        args = [a for a in args if a not in ("--fail-fast", "-x")]
 
     # --file / -f：从文件读取问题（每行一个）
     file_path = None
@@ -268,8 +284,12 @@ def main() -> None:
         header += f"\n问题来源：{source_desc}（共 {len(targets)} 个）"
     print(header + "\n", file=sys.stderr)
 
+    batch = len(targets) > 1
+    success = 0
+    failures: list[tuple[int, str]] = []      # (问题序号, 错误文本)
+
     for i, question in enumerate(targets, 1):
-        if len(targets) > 1:
+        if batch:
             print(f"──── 问题 {i}/{len(targets)} ────", file=sys.stderr)
         print(f"问：{question}", file=sys.stderr)
         print("答：", end="", file=sys.stderr, flush=True)
@@ -289,20 +309,43 @@ def main() -> None:
         started = time.perf_counter()
         try:
             record["answer"] = ask_stream(client, model, question, show_reasoning)
-        except SystemExit as exc:      # ask_stream 用 sys.exit 报错：先记账，再放行
+        except ChatError as exc:
+            err = str(exc).strip()
             record["status"] = "error"
-            record["error"] = str(exc).strip()
+            record["error"] = err
             record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
-            log_run(record)
-            raise
+            log_run(record)                  # 失败也照样落盘，一条不丢
+            failures.append((i, err))
+            print(f"\n[问题 {i}] 失败：{err}", file=sys.stderr)
+
+            if not batch:
+                sys.exit(1)                  # 单条问答：fail-fast（保持原行为）
+            if fail_fast:
+                break                        # 批量 + --fail-fast：就停在这里
+            print(file=sys.stderr)
+            continue                         # 批量默认：记下错误，继续下一题
 
         record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
         log_run(record)
+        success += 1
 
         # stdout 只写正文：每段回答以换行结束，多段之间自然分隔
         sys.stdout.write("\n")
         sys.stdout.flush()
         print(file=sys.stderr)   # 终端里空一行（只影响 stderr）
+
+    if batch:
+        processed = success + len(failures)
+        print("\n──── 汇总 ────", file=sys.stderr)
+        print(f"成功 {success} / 失败 {len(failures)} / 共 {len(targets)}", file=sys.stderr)
+        if processed < len(targets):
+            print(f"（已提前停止，剩余 {len(targets) - processed} 题未执行）", file=sys.stderr)
+        if failures:
+            print("失败题目：" + "、".join(str(i) for i, _ in failures), file=sys.stderr)
+            print(f"首个错误：{failures[0][1]}", file=sys.stderr)
+            if len(failures) > 1:
+                print(f"其余 {len(failures) - 1} 条错误见 {LOG_PATH.name}（status=error）", file=sys.stderr)
+            sys.exit(1)
 
 
 if __name__ == "__main__":
