@@ -20,8 +20,6 @@
 
 import json
 import sys
-import time
-from datetime import datetime
 
 from openai import APIConnectionError, APIError, AuthenticationError, RateLimitError, OpenAI
 
@@ -29,10 +27,10 @@ from chat import (
     ChatError,
     force_utf8,
     load_config,
-    log_run,
     make_client,
     read_questions,
     read_stdin_questions,
+    run_question,
     to_chat_error,
 )
 
@@ -136,36 +134,22 @@ def main() -> None:
             print(f"──── 问题 {i}/{len(questions)} ────", file=sys.stderr)
         print(f"问：{question}", file=sys.stderr)
 
-        record = {
-            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "source": "act",
-            "model": model,
-            "base_url": base_url,
-            "question": question,
-            "answer": None,
-            "status": "ok",
-            "error": None,
-            "elapsed_ms": None,
-        }
-        started = time.perf_counter()
-        try:
-            data = ask_json(client, model, question)
-        except ChatError as exc:
-            err = str(exc).strip()
-            record["status"] = "error"
-            record["error"] = err
-            record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
-            log_run(record)
+        record, data = run_question(
+            question,
+            source="act",
+            model=model,
+            base_url=base_url,
+            call=lambda q=question: ask_json(client, model, q),
+            answer_to_text=lambda d: json.dumps(d, ensure_ascii=False),
+        )
+
+        if record["status"] == "error":
             failures += 1
-            print(f"[问题 {i}] 失败：{err}", file=sys.stderr)
+            print(f"[问题 {i}] 失败：{record['error']}", file=sys.stderr)
             if not batch:
                 sys.exit(1)
             continue
 
-        text = json.dumps(data, ensure_ascii=False)
-        record["answer"] = text
-        record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
-        log_run(record)
         success += 1
 
         # stdout 只有 JSON：默认一行一个对象；--pretty 时缩进

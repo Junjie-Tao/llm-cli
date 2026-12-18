@@ -212,6 +212,53 @@ def log_run(record: dict) -> None:
         print(f"警告：日志写入失败（{exc}），本次继续执行。", file=sys.stderr)
 
 
+def make_record(source: str, model: str, base_url: str, question: str) -> dict:
+    """构造一条 runs.jsonl 记录（答案与耗时留空，由 run_question 填）。"""
+    return {
+        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "source": source,
+        "model": model,
+        "base_url": base_url,
+        "question": question,
+        "answer": None,
+        "status": "ok",
+        "error": None,
+        "elapsed_ms": None,
+    }
+
+
+def run_question(
+    question: str,
+    *,
+    source: str,
+    model: str,
+    base_url: str,
+    call,
+    answer_to_text=None,
+) -> tuple[dict, object | None]:
+    """跑一道题：计时、捕获 ChatError、写 runs.jsonl。
+
+    call           无参可调用对象，返回本次答案（成功时）；失败时抛 ChatError。
+    answer_to_text 把返回值转成写入日志的文本；不传则原样记录。
+    返回 (record, payload)；失败时 payload 为 None、record["status"] == "error"。
+    """
+    record = make_record(source, model, base_url, question)
+    started = time.perf_counter()
+    try:
+        payload = call()
+    except ChatError as exc:
+        record["status"] = "error"
+        record["error"] = str(exc).strip()
+        record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+        log_run(record)
+        return record, None
+
+    record["answer"] = answer_to_text(payload) if answer_to_text else payload
+    record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+    log_run(record)
+    return record, payload
+
+
 def force_utf8(stream) -> None:
     """Windows 下被重定向（管道/文件）时，把输出流切成 UTF-8，避免中文乱码。"""
     if os.name == "nt" and not stream.isatty():
@@ -307,26 +354,16 @@ def main() -> None:
         print("答：", end="", file=sys.stderr, flush=True)
 
         # 返回值先留着，Day 5 的 JSON 解析要用它
-        record = {
-            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "source": source_kind,
-            "model": model,
-            "base_url": base_url,
-            "question": question,
-            "answer": None,
-            "status": "ok",
-            "error": None,
-            "elapsed_ms": None,
-        }
-        started = time.perf_counter()
-        try:
-            record["answer"] = ask_stream(client, model, question, show_reasoning)
-        except ChatError as exc:
-            err = str(exc).strip()
-            record["status"] = "error"
-            record["error"] = err
-            record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
-            log_run(record)                  # 失败也照样落盘，一条不丢
+        record, _ = run_question(
+            question,
+            source=source_kind,
+            model=model,
+            base_url=base_url,
+            call=lambda q=question: ask_stream(client, model, q, show_reasoning),
+        )
+
+        if record["status"] == "error":
+            err = record["error"]
             failures.append((i, err))
             print(f"\n[问题 {i}] 失败：{err}", file=sys.stderr)
 
@@ -337,8 +374,6 @@ def main() -> None:
             print(file=sys.stderr)
             continue                         # 批量默认：记下错误，继续下一题
 
-        record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
-        log_run(record)
         success += 1
 
         # stdout 只写正文：每段回答以换行结束，多段之间自然分隔
