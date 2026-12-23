@@ -96,20 +96,20 @@ def list_candidates(root: Path) -> list[str]:
     return sorted(p.name for p in root.iterdir() if p.is_file())
 
 
-def validate_plan(plan, root, *, candidates=None, force: bool = False) -> list[tuple[str, str]]:
+def validate_plan(plan, root, *, candidates=None) -> list[tuple[str, str]]:
     """校验模型生成的 rename 计划（不信任模型）。
 
     plan        模型返回的 JSON 对象：
                 {"action": "rename", "reason": "...", "plan": [{"from": "...", "to": "..."}]}
     root        允许操作的目录；所有路径都必须落在它里面
     candidates  程序生成的候选文件名集合；不传则取 root 下的一级文件名
-    force       为 True 时允许覆盖已存在的目标
 
     通过返回 [(from, to), ...]；不通过抛 ValueError（中文原因）。
-    只校验，不执行任何文件操作。
+    只校验，不执行任何文件操作。目标已存在一律拒绝（目前不支持覆盖）。
     """
     root = Path(root).resolve()
     candidates = set(candidates) if candidates is not None else set(list_candidates(root))
+    cand_map = {c.casefold(): c for c in candidates}   # Windows 文件系统大小写不敏感
 
     if not isinstance(plan, dict):
         raise ValueError("计划不合法：顶层必须是 JSON 对象")
@@ -166,7 +166,8 @@ def validate_plan(plan, root, *, candidates=None, force: bool = False) -> list[t
         if not src_path.is_file():
             problems.append(f"{where}.from 不是文件：{src!r}")
             continue
-        if src not in candidates:
+        canonical_src = cand_map.get(src.casefold())
+        if canonical_src is None:
             problems.append(f"{where}.from 不在候选列表中（模型编造的文件名？）：{src!r}")
             continue
 
@@ -181,10 +182,10 @@ def validate_plan(plan, root, *, candidates=None, force: bool = False) -> list[t
             problems.append(f"{where}.to 不能是 {dst!r}")
             continue
 
-        if src in seen_from:
-            problems.append(f"{where}.from 重复出现：{src!r}")
+        if canonical_src.casefold() in seen_from:
+            problems.append(f"{where}.from 重复出现：{canonical_src!r}")
             continue
-        if dst in seen_to:
+        if dst.casefold() in seen_to:
             problems.append(f"{where}.to 重复出现：{dst!r}")
             continue
 
@@ -192,13 +193,13 @@ def validate_plan(plan, root, *, candidates=None, force: bool = False) -> list[t
         if not dst_path.is_relative_to(root):
             problems.append(f"{where}.to 路径越界：{dst!r}")
             continue
-        if dst_path.exists() and not force:
-            problems.append(f"{where}.to 目标已存在（会覆盖已有文件）：{dst!r}；确需覆盖请加 --force")
+        if dst_path.exists():
+            problems.append(f"{where}.to 目标已存在（会覆盖已有文件）：{dst!r}")
             continue
 
-        seen_from.add(src)
-        seen_to.add(dst)
-        result.append((src, dst))
+        seen_from.add(canonical_src.casefold())
+        seen_to.add(dst.casefold())
+        result.append((canonical_src, dst))
 
     if problems:
         raise ValueError("计划不合法：" + "；".join(problems))
@@ -211,10 +212,7 @@ def main() -> None:
 
     args = sys.argv[1:]
 
-    if args and args[0] in ("-h", "--help"):
-        print(__doc__)
-        return
-
+    # 先剥离开关类参数，再判断 --help（否则 "act.py --pretty -h" 会把 -h 当问题）
     pretty = False
     if "--pretty" in args:
         pretty = True
@@ -229,6 +227,10 @@ def main() -> None:
             file_path = args[idx + 1]
             del args[idx:idx + 2]
             break
+
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__)
+        return
 
     if file_path:
         questions = read_questions(file_path)
