@@ -35,7 +35,7 @@
 运行日志：
     每个问题一行，追加写入同目录的 runs.jsonl（UTF-8 / 每行一个 JSON 对象）
     字段：ts / source / model / base_url / question / answer / status / error / elapsed_ms
-    写日志失败只会在 stderr 报警告，不会中断问答
+    写入前会校验记录结构（字段齐全、类型正确）；校验不通过或写文件失败只在 stderr 报警告，不会中断问答
 
 配置来自同目录的 .env：DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL / DEEPSEEK_MODEL
 """
@@ -203,13 +203,73 @@ def ask_stream(client: OpenAI, model: str, question: str, show_reasoning: bool) 
         sys.exit("\n已手动中断。")
 
 
-def log_run(record: dict) -> None:
-    """把一条记录追加到 runs.jsonl（每行一个 JSON）。写失败不中断主流程。"""
+# runs.jsonl 记录的字段 → 允许的类型
+RECORD_TYPES = {
+    "ts": (str,),
+    "source": (str,),
+    "model": (str,),
+    "base_url": (str,),
+    "question": (str,),
+    "answer": (str, type(None)),
+    "status": (str,),
+    "error": (str, type(None)),
+    "elapsed_ms": (int, type(None)),
+}
+
+
+def validate_record(record) -> None:
+    """校验一条 runs.jsonl 记录的结构；不合法时抛 ValueError（中文原因）。"""
+    if not isinstance(record, dict):
+        raise ValueError("记录必须是 JSON 对象（dict）")
+
+    problems: list[str] = []
+    for name, allowed in RECORD_TYPES.items():
+        if name not in record:
+            problems.append(f"缺少字段 {name}")
+            continue
+        value = record[name]
+        ok = isinstance(value, allowed)
+        if name == "elapsed_ms" and isinstance(value, bool):   # bool 是 int 的子类，不算合法
+            ok = False
+        if not ok:
+            problems.append(f"字段 {name} 类型不对：{type(value).__name__}")
+
+    if isinstance(record.get("status"), str) and record["status"] not in ("ok", "error"):
+        problems.append(f"status 只能是 ok / error：{record['status']!r}")
+
+    elapsed = record.get("elapsed_ms")
+    if isinstance(elapsed, int) and not isinstance(elapsed, bool) and elapsed < 0:
+        problems.append("elapsed_ms 不能是负数")
+
+    ts = record.get("ts")
+    if isinstance(ts, str):
+        try:
+            datetime.fromisoformat(ts)
+        except ValueError:
+            problems.append(f"ts 不是合法的 ISO 时间：{ts!r}")
+
+    if problems:
+        raise ValueError("记录结构不合法：" + "；".join(problems))
+
+
+def log_run(record: dict) -> bool:
+    """校验并追加一条记录到 runs.jsonl（每行一个 JSON）。
+
+    结构不合法或写入失败都只在 stderr 报警告，不中断主流程；返回是否写入成功。
+    """
+    try:
+        validate_record(record)
+    except ValueError as exc:
+        print(f"警告：{exc}，本条未写入。", file=sys.stderr)
+        return False
+
     try:
         with LOG_PATH.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError as exc:
         print(f"警告：日志写入失败（{exc}），本次继续执行。", file=sys.stderr)
+        return False
+    return True
 
 
 def make_record(source: str, model: str, base_url: str, question: str) -> dict:
