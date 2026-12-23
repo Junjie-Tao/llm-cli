@@ -48,6 +48,8 @@ desktop.ini
 # ===== 运行输出 / 日志 / 本地数据 =====
 *.log
 runs.jsonl
+actions.jsonl
+pending_plan.json
 logs/
 data/
 output/
