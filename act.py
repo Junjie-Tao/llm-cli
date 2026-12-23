@@ -20,6 +20,7 @@
 
 import json
 import sys
+from pathlib import Path
 
 from openai import APIConnectionError, APIError, AuthenticationError, RateLimitError, OpenAI
 
@@ -84,6 +85,124 @@ def ask_json(
 
     text = resp.choices[0].message.content or ""
     return parse_json_object(text)
+
+
+SUPPORTED_ACTIONS = {"rename"}
+
+
+def list_candidates(root: Path) -> list[str]:
+    """程序在提问前生成的候选文件名列表：root 下的一级文件（按名字排序）。"""
+    root = Path(root).resolve()
+    return sorted(p.name for p in root.iterdir() if p.is_file())
+
+
+def validate_plan(plan, root, *, candidates=None, force: bool = False) -> list[tuple[str, str]]:
+    """校验模型生成的 rename 计划（不信任模型）。
+
+    plan        模型返回的 JSON 对象：
+                {"action": "rename", "reason": "...", "plan": [{"from": "...", "to": "..."}]}
+    root        允许操作的目录；所有路径都必须落在它里面
+    candidates  程序生成的候选文件名集合；不传则取 root 下的一级文件名
+    force       为 True 时允许覆盖已存在的目标
+
+    通过返回 [(from, to), ...]；不通过抛 ValueError（中文原因）。
+    只校验，不执行任何文件操作。
+    """
+    root = Path(root).resolve()
+    candidates = set(candidates) if candidates is not None else set(list_candidates(root))
+
+    if not isinstance(plan, dict):
+        raise ValueError("计划不合法：顶层必须是 JSON 对象")
+
+    problems: list[str] = []
+
+    action = plan.get("action")
+    if action != "rename":
+        problems.append(f"不支持的动作：{action!r}（目前只支持 rename）")
+
+    reason = plan.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        problems.append("reason 必须是字符串")
+
+    items = plan.get("plan")
+    if not isinstance(items, list) or not items:
+        problems.append("plan 必须是非空数组")
+        items = []
+
+    seen_from: set[str] = set()
+    seen_to: set[str] = set()
+    result: list[tuple[str, str]] = []
+
+    for i, item in enumerate(items, 1):
+        where = f"plan[{i}]"
+        if not isinstance(item, dict):
+            problems.append(f"{where} 必须是对象")
+            continue
+
+        src = item.get("from")
+        dst = item.get("to")
+        if not isinstance(src, str) or not src.strip():
+            problems.append(f"{where}.from 缺失或不是非空字符串")
+            continue
+        if not isinstance(dst, str) or not dst.strip():
+            problems.append(f"{where}.to 缺失或不是非空字符串")
+            continue
+
+        # --- from：绝对路径 / 盘符 / ".." 一律拒绝 ---
+        if Path(src).is_absolute() or Path(src).drive or ":" in src:
+            problems.append(f"{where}.from 路径越界：不能是绝对路径或带盘符：{src!r}")
+            continue
+        if ".." in Path(src).parts:
+            problems.append(f"{where}.from 路径越界：不允许出现 '..'：{src!r}")
+            continue
+
+        src_path = (root / src).resolve()
+        if not src_path.is_relative_to(root):
+            problems.append(f"{where}.from 路径越界（不在工作目录内）：{src!r}")
+            continue
+        if not src_path.exists():
+            problems.append(f"{where}.from 文件不存在：{src!r}")
+            continue
+        if not src_path.is_file():
+            problems.append(f"{where}.from 不是文件：{src!r}")
+            continue
+        if src not in candidates:
+            problems.append(f"{where}.from 不在候选列表中（模型编造的文件名？）：{src!r}")
+            continue
+
+        # --- to：只能是文件名，不能带路径 ---
+        if Path(dst).is_absolute() or Path(dst).drive or ":" in dst:
+            problems.append(f"{where}.to 不能是绝对路径或带盘符：{dst!r}")
+            continue
+        if "/" in dst or "\\" in dst:
+            problems.append(f"{where}.to 只能是一个文件名，不能包含路径分隔符：{dst!r}")
+            continue
+        if dst in (".", ".."):
+            problems.append(f"{where}.to 不能是 {dst!r}")
+            continue
+
+        if src in seen_from:
+            problems.append(f"{where}.from 重复出现：{src!r}")
+            continue
+        if dst in seen_to:
+            problems.append(f"{where}.to 重复出现：{dst!r}")
+            continue
+
+        dst_path = (root / dst).resolve()
+        if not dst_path.is_relative_to(root):
+            problems.append(f"{where}.to 路径越界：{dst!r}")
+            continue
+        if dst_path.exists() and not force:
+            problems.append(f"{where}.to 目标已存在（会覆盖已有文件）：{dst!r}；确需覆盖请加 --force")
+            continue
+
+        seen_from.add(src)
+        seen_to.add(dst)
+        result.append((src, dst))
+
+    if problems:
+        raise ValueError("计划不合法：" + "；".join(problems))
+    return result
 
 
 def main() -> None:
